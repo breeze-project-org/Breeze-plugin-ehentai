@@ -1,10 +1,12 @@
 import { SearchResultContract } from "breeze-plugin-kit";
 import type { PluginSettings, SearchComicPayload } from "../domain/types";
+import { validationError } from "../errors/plugin-error";
 import { mapSearchResult } from "../mappers/comic.mapper";
 import { httpClient } from "../network/client";
 import { buildSearchEndpoint, buildSearchNavigationEndpoint } from "../network/endpoints";
 import { parseSearchPage } from "../parsers/search.parser";
 import { asRecord, normalizeKeyword, normalizePage } from "../utils/guards";
+import { searchLanguageOptions } from "../utils/tag-translation";
 import { buildRequestConfig } from "./settings.service";
 
 function toEnabledFlag(value: unknown): "on" | undefined {
@@ -36,7 +38,7 @@ function pickValue(
   return payloadMap[key];
 }
 
-function readSelectedCategories(value: unknown): Set<string> | undefined {
+function readSelectedOptions(value: unknown): Set<string> | undefined {
   if (Array.isArray(value)) {
     return new Set(
       value
@@ -60,6 +62,30 @@ function readSelectedCategories(value: unknown): Set<string> | undefined {
   return undefined;
 }
 
+export function readSearchLanguages(value: unknown): string[] {
+  const selected = readSelectedOptions(value);
+  return searchLanguageOptions.map((option) => option.value).filter((tag) => selected?.has(tag));
+}
+
+function buildSearchKeyword(rawKeyword: unknown, languages: string[]): string {
+  if (!languages.length) return normalizeKeyword(rawKeyword);
+  const keyword = String(rawKeyword ?? "").trim() ? normalizeKeyword(rawKeyword) : "";
+  const terms = keyword.match(/(?:[^\s",]+|"[^"]*")+/g) ?? [];
+  // EH 只支持一组 OR。混在一起会把用户已有的 OR 标签误算作语言命中。
+  if (languages.length > 1 && terms.some((term) => term.startsWith("~"))) {
+    throw validationError("关键词已使用 ~ 或搜索，请只选一种语言，或移除关键词中的 ~ 条件。");
+  }
+  const inclusions = terms.filter(
+    (term) => !/^(?:-|~?(?:uploader|uploaduid|gid|comment|favnote):)/i.test(term),
+  );
+  const prefix = languages.length === 1 ? "l:" : "~l:";
+  const query = [keyword, ...languages.map((tag) => prefix + tag + "$")].filter(Boolean).join(" ");
+  if (inclusions.length + languages.length > 5 || query.length > 200) {
+    throw validationError("搜索超出站点限制（最多 5 个包含词、200 个字符），请减少关键词或语言。");
+  }
+  return query;
+}
+
 function computeFCatsBySelectedCategories(selectedCategories: Set<string>): string {
   let fCats = 0;
   if (!selectedCategories.has("misc")) fCats += 1;
@@ -80,7 +106,7 @@ function buildAdvancedQuery(
   payloadMap: Record<string, unknown>,
 ): Record<string, unknown> {
   const query: Record<string, unknown> = {};
-  const selectedCategories = readSelectedCategories(pickValue(extern, payloadMap, "categories"));
+  const selectedCategories = readSelectedOptions(pickValue(extern, payloadMap, "categories"));
   if (selectedCategories) {
     query.f_cats = computeFCatsBySelectedCategories(selectedCategories);
   } else {
@@ -138,7 +164,6 @@ export async function searchComicService(
   settings: PluginSettings,
 ): Promise<SearchResultContract> {
   const payloadMap = asRecord(payload as unknown as Record<string, unknown>);
-  const keyword = normalizeKeyword(payload.keyword);
   const page = normalizePage(payload.page, 1);
   const extern = asRecord(payload.extern);
   const isSearchAggregate =
@@ -157,7 +182,15 @@ export async function searchComicService(
       ? buildSearchNavigationEndpoint(currentUrlFromExtern, settings.site)
       : page > 1 && nextUrlFromExtern
         ? buildSearchNavigationEndpoint(nextUrlFromExtern, settings.site)
-        : buildSearchEndpoint(keyword, page, settings.site, advancedQuery);
+        : buildSearchEndpoint(
+            buildSearchKeyword(
+              payload.keyword,
+              readSearchLanguages(pickValue(extern, payloadMap, "languages")),
+            ),
+            page,
+            settings.site,
+            advancedQuery,
+          );
 
   const requestConfig = buildRequestConfig(settings);
   const html = requestConfig
