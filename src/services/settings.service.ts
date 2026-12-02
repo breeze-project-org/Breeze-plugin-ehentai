@@ -8,10 +8,13 @@ import {
   EH_IGNEOUS_CONFIG_KEY,
   EH_MEMBER_ID_CONFIG_KEY,
   EH_PASS_HASH_CONFIG_KEY,
+  EH_SK_CONFIG_KEY,
+  EH_SK_SITE_CONFIG_KEY,
 } from "../domain/constants";
 import type { PluginSettings, SiteSetting } from "../domain/types";
 import { mapSettingsBundle } from "../mappers/settings.mapper";
 import { probeExAccess, type ExAuthProbeResult } from "../network/ex-auth";
+import { fetchSkCookie } from "../network/sk-auth";
 import {
   applyProbeCache,
   describeFrontingStatus,
@@ -30,6 +33,7 @@ import { compareVersions, getAppVersionCached, supportsFrontingVersion } from ".
 
 const COOKIE_NAME_BLACKLIST = new Set(["cf_clearance"]);
 const EX_PROBE_ERROR_BACKOFF_MS = 60_000;
+const SK_CAPTURE_ERROR_BACKOFF_MS = 60_000;
 
 type ExAccessProbeState = { key: string; status: "granted" | "denied" };
 
@@ -37,6 +41,10 @@ let exAccessProbeState: ExAccessProbeState | null = null;
 let exAccessProbeInFlight: { key: string; promise: Promise<ExAuthProbeResult> } | null = null;
 let exProbeErrorBackoffUntil = 0;
 let exFallbackNotified = false;
+
+let skMemo: { key: string; sk: string } | null = null;
+const skCaptureInFlight = new Map<string, Promise<string>>();
+const skCaptureBlockedUntil = new Map<string, number>();
 
 function decodeConfigString(raw: unknown, fallback = ""): string {
   if (raw === undefined || raw === null) {
@@ -181,6 +189,10 @@ async function fallbackToEh(
   }
 
   const cleared: PluginSettings = { ...settings, site: "EH", igneous: "" };
+  if (cleared.sk && cleared.skSite !== "EH") {
+    cleared.sk = "";
+    cleared.skSite = "";
+  }
   return { ...cleared, forumCookie: buildForumCookie(cleared) };
 }
 
@@ -393,11 +405,13 @@ export function buildForumCookie(parts: {
   ipb_member_id?: string;
   ipb_pass_hash?: string;
   igneous?: string;
+  sk?: string;
 }): string {
   const pairs = [
     parts.ipb_member_id ? `ipb_member_id=${parts.ipb_member_id}` : "",
     parts.ipb_pass_hash ? `ipb_pass_hash=${parts.ipb_pass_hash}` : "",
     parts.igneous ? `igneous=${parts.igneous}` : "",
+    parts.sk ? `sk=${parts.sk}` : "",
   ].filter(Boolean);
   return sanitizeForumCookie(pairs.join("; "));
 }
@@ -410,6 +424,106 @@ export async function saveCookiePart(key: string, rawValue: unknown): Promise<st
     // In local tests there is no host bridge; keep graceful fallback.
   }
   return value;
+}
+
+function buildSkCaptureKey(settings: PluginSettings): string {
+  return [settings.site, settings.ipb_member_id, settings.ipb_pass_hash].join("|");
+}
+
+function withSkCookie(settings: PluginSettings, sk: string): PluginSettings {
+  return {
+    ...settings,
+    sk,
+    skSite: settings.site,
+    forumCookie: buildForumCookie({ ...settings, sk }),
+  };
+}
+
+export function resetSkCookieState(): void {
+  skMemo = null;
+  skCaptureInFlight.clear();
+  skCaptureBlockedUntil.clear();
+}
+
+export async function clearSkCookie(): Promise<void> {
+  resetSkCookieState();
+  await Promise.all([
+    saveCookiePart(EH_SK_CONFIG_KEY, ""),
+    saveCookiePart(EH_SK_SITE_CONFIG_KEY, ""),
+  ]);
+}
+
+/**
+ * 网页端只有在请求带上 `sk` 时才会按账号的 My Tags（Hidden/软权重）过滤；
+ * 仅靠 ipb_member_id/ipb_pass_hash 服务端不会应用过滤。首次搜索/列表时用
+ * 登录态访问 /mytags 换一个 sk，成功即落库并挂到后续请求上。
+ *
+ * 失败按 60s 退避，避免每次翻页都打一次 /mytags；网络错误不影响原请求。
+ */
+export async function ensureSkCookie(settings: PluginSettings): Promise<PluginSettings> {
+  if (settings.sk && settings.skSite === settings.site) {
+    return settings;
+  }
+
+  let next = settings;
+  if (next.sk) {
+    next = {
+      ...next,
+      sk: "",
+      skSite: "",
+      forumCookie: buildForumCookie({ ...next, sk: "" }),
+    };
+  }
+
+  if (!next.ipb_member_id || !next.ipb_pass_hash) {
+    return next;
+  }
+
+  const key = buildSkCaptureKey(next);
+  if (skMemo?.key === key) {
+    return withSkCookie(next, skMemo.sk);
+  }
+  if (Date.now() < (skCaptureBlockedUntil.get(key) ?? 0)) {
+    return next;
+  }
+
+  let inFlight = skCaptureInFlight.get(key);
+  if (!inFlight) {
+    inFlight = fetchSkCookie({
+      site: next.site,
+      memberId: next.ipb_member_id,
+      passHash: next.ipb_pass_hash,
+      igneous: next.igneous,
+    }).finally(() => {
+      skCaptureInFlight.delete(key);
+    });
+    skCaptureInFlight.set(key, inFlight);
+  }
+
+  let sk = "";
+  try {
+    sk = await inFlight;
+  } catch (error) {
+    console.warn("[EH] 获取网页会话 sk 失败，暂时按未过滤处理", error);
+  }
+
+  if (!sk) {
+    skCaptureBlockedUntil.set(key, Date.now() + SK_CAPTURE_ERROR_BACKOFF_MS);
+    return next;
+  }
+
+  skMemo = { key, sk };
+  skCaptureBlockedUntil.delete(key);
+  await Promise.all([
+    saveCookiePart(EH_SK_CONFIG_KEY, sk),
+    saveCookiePart(EH_SK_SITE_CONFIG_KEY, next.site),
+  ]);
+  return withSkCookie(next, sk);
+}
+
+export async function readConfiguredSite(): Promise<SiteSetting> {
+  const raw = await loadConfigString("site", DEFAULT_SETTINGS.site);
+  return String(raw ?? "").trim().toUpperCase() === "EX" ? "EX" : "EH";
 }
 
 export function resetExAccessProbeCache(): void {
@@ -471,6 +585,8 @@ export async function readSettings(
     storedMemberId,
     storedPassHash,
     storedIgneous,
+    storedSk,
+    storedSkSite,
     storedDirectConnect,
     storedDirectCustomIps,
   ] = await Promise.all([
@@ -479,6 +595,8 @@ export async function readSettings(
     loadConfigString(EH_MEMBER_ID_CONFIG_KEY, DEFAULT_SETTINGS.ipb_member_id),
     loadConfigString(EH_PASS_HASH_CONFIG_KEY, DEFAULT_SETTINGS.ipb_pass_hash),
     loadConfigString(EH_IGNEOUS_CONFIG_KEY, DEFAULT_SETTINGS.igneous),
+    loadConfigString(EH_SK_CONFIG_KEY, DEFAULT_SETTINGS.sk),
+    loadConfigString(EH_SK_SITE_CONFIG_KEY, DEFAULT_SETTINGS.skSite),
     loadConfigString(EH_DIRECT_CONNECT_CONFIG_KEY, String(DEFAULT_SETTINGS.directConnect)),
     loadConfigString(EH_DIRECT_CUSTOM_IPS_CONFIG_KEY, DEFAULT_SETTINGS.directCustomIps),
   ]);
@@ -492,11 +610,26 @@ export async function readSettings(
     ipb_member_id: readExternString(externMap, EH_MEMBER_ID_CONFIG_KEY) || storedMemberId,
     ipb_pass_hash: readExternString(externMap, EH_PASS_HASH_CONFIG_KEY) || storedPassHash,
     igneous: readExternString(externMap, EH_IGNEOUS_CONFIG_KEY) || storedIgneous,
+    sk: "",
+    skSite: "" as SiteSetting | "",
     directConnect:
       externMap.directConnect !== undefined ? externMap.directConnect : storedDirectConnect,
     directCustomIps:
       readExternString(externMap, EH_DIRECT_CUSTOM_IPS_CONFIG_KEY) || storedDirectCustomIps,
   };
+
+  // sk 与站点绑定：表站会话不能发给里站，反之亦然。
+  const requestedSite: SiteSetting = merged.site === "EX" ? "EX" : "EH";
+  // 只有 sk 与当前凭据属于同一份配置时才复用；extern 覆盖成别的账号时必须重新取。
+  const storedCredentialsMatch =
+    merged.ipb_member_id === storedMemberId && merged.ipb_pass_hash === storedPassHash;
+  const storedSkForSite =
+    Boolean(storedSk) &&
+    storedCredentialsMatch &&
+    String(storedSkSite ?? "").trim().toUpperCase() === requestedSite;
+  merged.sk =
+    readExternString(externMap, EH_SK_CONFIG_KEY) || (storedSkForSite ? storedSk : "");
+  merged.skSite = merged.sk ? requestedSite : "";
 
   // Backward compatibility: legacy extern aggregate cookie overrides parts.
   const legacyExternCookie =
@@ -508,6 +641,11 @@ export async function readSettings(
     merged.ipb_pass_hash =
       findCookieValue(legacyExternCookie, "ipb_pass_hash") || merged.ipb_pass_hash;
     merged.igneous = findCookieValue(legacyExternCookie, "igneous") || merged.igneous;
+    const legacySk = findCookieValue(legacyExternCookie, "sk");
+    if (legacySk) {
+      merged.sk = legacySk;
+      merged.skSite = requestedSite;
+    }
   }
 
   let settings = validateSettingsInput(merged);
@@ -521,6 +659,10 @@ export async function readSettings(
 
   if (!options?.skipExProbe) {
     settings = await ensureExAccess(settings);
+    // EX 探测可能回退到表站：清掉里站会话，避免把 EX sk 发给 EH。
+    if (settings.sk && settings.skSite !== settings.site) {
+      settings = { ...settings, sk: "", skSite: "" };
+    }
     settings = { ...settings, forumCookie: buildForumCookie(settings) };
   }
 

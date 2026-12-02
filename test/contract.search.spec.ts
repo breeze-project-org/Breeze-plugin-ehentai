@@ -154,7 +154,7 @@ describe("search contract", () => {
       keyword: "test",
       extern: {
         site: "EX",
-        forumCookie: "ipb_member_id=1; ipb_pass_hash=2; igneous=stale",
+        forumCookie: "ipb_member_id=1; ipb_pass_hash=2; igneous=stale; sk=session123",
       },
     });
 
@@ -170,6 +170,7 @@ describe("search contract", () => {
       | { headers?: Record<string, string> }
       | undefined;
     expect(String(retryConfig?.headers?.Cookie ?? "")).toContain("igneous=fresh12345678901");
+    expect(String(retryConfig?.headers?.Cookie ?? "")).toContain("sk=session123");
     expect(metaSpy).toHaveBeenCalledTimes(5);
   });
 

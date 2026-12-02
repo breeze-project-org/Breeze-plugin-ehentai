@@ -59,7 +59,9 @@ export function buildNonSearchSiteAttempts(
   const ehFirstSettings: PluginSettings = {
     ...settings,
     site: "EH",
-    forumCookie: removeCookieNames(settings.forumCookie, ["igneous"]),
+    sk: "",
+    skSite: "",
+    forumCookie: removeCookieNames(settings.forumCookie, ["igneous", "sk"]),
   };
 
   return [

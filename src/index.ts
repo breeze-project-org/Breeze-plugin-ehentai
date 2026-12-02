@@ -37,6 +37,8 @@ import {
   EH_IGNEOUS_CONFIG_KEY,
   EH_MEMBER_ID_CONFIG_KEY,
   EH_PASS_HASH_CONFIG_KEY,
+  EH_SK_CONFIG_KEY,
+  EH_SK_SITE_CONFIG_KEY,
   PLUGIN_SOURCE,
   PLUGIN_UUID,
 } from "./domain/constants";
@@ -61,12 +63,16 @@ import { getPreviewService } from "./services/preview.service";
 import { searchComicService } from "./services/search.service";
 import {
   buildRequestConfig,
+  clearSkCookie,
+  ensureSkCookie,
   findCookieValue,
   getSettingsBundleService,
   migrateLegacyForumCookieIfNeeded,
+  readConfiguredSite,
   readSettings,
   removeCookieNames,
   resetExAccessProbeCache,
+  resetSkCookieState,
   saveCookiePart,
 } from "./services/settings.service";
 import { asRecord } from "./utils/guards";
@@ -270,7 +276,22 @@ export async function getFunctionPage(
     const keyword = String(payload.keyword ?? extern.keyword ?? "").trim();
     const rankType = String(extern.rankType ?? payload.rankType ?? "day").trim();
 
-    const settings = await readSettings(extern);
+    let settings = await readSettings(extern);
+    if (source === "ranking") {
+      // 排行榜固定走表站且不过滤 My Tags；不要把里站会话（igneous/sk）发给 EH。
+      if (settings.site === "EX") {
+        settings = {
+          ...settings,
+          site: "EH",
+          igneous: "",
+          sk: "",
+          skSite: "",
+          forumCookie: removeCookieNames(settings.forumCookie, ["igneous", "sk"]),
+        };
+      }
+    } else {
+      settings = await ensureSkCookie(settings);
+    }
     const requestConfig = buildRequestConfig(settings);
 
     function buildBaseEndpoint(): string {
@@ -725,6 +746,9 @@ async function setEhentaiCookiePart(
   }
   const sanitizedValue = normalizeCookiePartValue(value, expectedKey);
   await saveCookiePart(expectedKey, sanitizedValue);
+  if (expectedKey === EH_MEMBER_ID_CONFIG_KEY || expectedKey === EH_PASS_HASH_CONFIG_KEY) {
+    await clearSkCookie();
+  }
   resetExAccessProbeCache();
   return {
     source: PLUGIN_SOURCE,
@@ -783,6 +807,7 @@ export async function setEhentaiForumCookie(
       saveCookiePart(EH_PASS_HASH_CONFIG_KEY, passHash),
       saveCookiePart(EH_IGNEOUS_CONFIG_KEY, igneous),
     ]);
+    await clearSkCookie();
     resetExAccessProbeCache();
     return {
       source: PLUGIN_SOURCE,
@@ -815,15 +840,20 @@ export async function setEhentaiForumCookie(
 
   const memberId = findCookieValue(sanitizedIncomingCookie, "ipb_member_id");
   const passHash = findCookieValue(sanitizedIncomingCookie, "ipb_pass_hash");
+  const incomingSk = findCookieValue(sanitizedIncomingCookie, "sk");
+  const currentSite = await readConfiguredSite();
+  resetSkCookieState();
 
   await Promise.all([
     saveCookiePart(EH_MEMBER_ID_CONFIG_KEY, memberId),
     saveCookiePart(EH_PASS_HASH_CONFIG_KEY, passHash),
     saveCookiePart(EH_IGNEOUS_CONFIG_KEY, ""),
+    saveCookiePart(EH_SK_CONFIG_KEY, incomingSk),
+    saveCookiePart(EH_SK_SITE_CONFIG_KEY, incomingSk ? currentSite : ""),
   ]);
 
   const persistedCookieNames = extractCookieNames(sanitizedIncomingCookie).filter(
-    (name) => name === "ipb_member_id" || name === "ipb_pass_hash",
+    (name) => name === "ipb_member_id" || name === "ipb_pass_hash" || name === "sk",
   );
   console.log(
     "[EH] setEhentaiForumCookie persisted",
@@ -845,7 +875,9 @@ export async function setEhentaiForumCookie(
       message:
         memberId && passHash
           ? "已保存论坛 cookie"
-          : "未检测到有效的论坛 cookie（已过滤 cf_clearance / igneous）",
+          : incomingSk
+            ? "已保存网页会话 cookie"
+            : "未检测到有效的论坛 cookie（已过滤 cf_clearance / igneous）",
     },
   };
 }

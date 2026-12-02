@@ -103,6 +103,17 @@ export function validateSettingsInput(input: Record<string, unknown>): PluginSet
   const ipb_member_id = String(input.ipb_member_id ?? "").trim();
   const ipb_pass_hash = String(input.ipb_pass_hash ?? "").trim();
   const igneous = String(input.igneous ?? "").trim();
+  const sk = String(input.sk ?? "").trim();
+  const skSiteRaw = String(input.skSite ?? "")
+    .trim()
+    .toUpperCase();
+  const skSite: SiteSetting | "" = sk
+    ? skSiteRaw === "EX"
+      ? "EX"
+      : skSiteRaw === "EH"
+        ? "EH"
+        : site
+    : "";
 
   // 默认关闭：只有宿主版本 > 3.0.37 时才提供前置能力，这里即使为 true，
   // 旧宿主上也只会走普通请求；语义上不该默认打开，统一按 DEFAULT_SETTINGS 的 false 处理。
@@ -118,6 +129,8 @@ export function validateSettingsInput(input: Record<string, unknown>): PluginSet
     ipb_member_id,
     ipb_pass_hash,
     igneous,
+    sk,
+    skSite,
     forumCookie: "",
     directConnect,
     directCustomIps,

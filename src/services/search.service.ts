@@ -8,6 +8,7 @@ import { asRecord, normalizeKeyword, normalizePage } from "../utils/guards";
 import {
   buildRequestConfig,
   disableExAccess,
+  ensureSkCookie,
   isBlankExResponse,
   recoverExAccess,
 } from "./settings.service";
@@ -157,7 +158,7 @@ export async function searchComicService(
   // 书签跳转回放：跳转那一次请求的 payload 顶层带 isSearchAggregate=true，
   // 直抓 extern 里记下的 currentUrl（当前页实际 URL）；平时走 nextUrl 链
   // （翻页）或关键词拼 URL（首屏）。标志只读顶层，不进 extern。
-  let activeSettings = settings;
+  let activeSettings = await ensureSkCookie(settings);
   let endpoint = "";
   let html = "";
   for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -177,8 +178,9 @@ export async function searchComicService(
       break;
     }
     // 里站返回空页 = igneous 已被服务端作废：先尝试换新值，仍不行就回退表站。
-    activeSettings =
+    const recovered =
       attempt === 0 ? await recoverExAccess(activeSettings) : await disableExAccess(activeSettings);
+    activeSettings = await ensureSkCookie(recovered);
   }
   const parsed = parseSearchPage(html);
 
