@@ -8,11 +8,10 @@ import {
   EH_IGNEOUS_CONFIG_KEY,
   EH_MEMBER_ID_CONFIG_KEY,
   EH_PASS_HASH_CONFIG_KEY,
-  EX_BASE_URL,
 } from "../domain/constants";
-import type { PluginSettings } from "../domain/types";
+import type { PluginSettings, SiteSetting } from "../domain/types";
 import { mapSettingsBundle } from "../mappers/settings.mapper";
-import { httpClient, type HttpTextResponseMeta } from "../network/client";
+import { probeExAccess, type ExAuthProbeResult } from "../network/ex-auth";
 import {
   applyProbeCache,
   describeFrontingStatus,
@@ -30,11 +29,13 @@ import { asRecord, validateSettingsInput } from "../utils/guards";
 import { compareVersions, getAppVersionCached, supportsFrontingVersion } from "../utils/version";
 
 const COOKIE_NAME_BLACKLIST = new Set(["cf_clearance"]);
-const EX_AUTH_REDIRECT_ALLOWED_HOSTS = new Set(["exhentai.org", "forums.e-hentai.org"]);
-const EX_AUTH_REDIRECT_MAX_STEPS = 6;
-const IGNEOUS_PLACEHOLDER_VALUES = new Set(["mystery"]);
+const EX_PROBE_ERROR_BACKOFF_MS = 60_000;
 
-let exAccessDeniedCached = false;
+type ExAccessProbeState = { key: string; status: "granted" | "denied" };
+
+let exAccessProbeState: ExAccessProbeState | null = null;
+let exAccessProbeInFlight: { key: string; promise: Promise<ExAuthProbeResult> } | null = null;
+let exProbeErrorBackoffUntil = 0;
 let exFallbackNotified = false;
 
 function decodeConfigString(raw: unknown, fallback = ""): string {
@@ -140,145 +141,30 @@ export function findCookieValue(rawCookie: string, name: string): string {
   return "";
 }
 
-function hasUsableIgneous(rawCookie: string): boolean {
-  const value = findCookieValue(rawCookie, "igneous").trim().toLowerCase();
-  if (!value) {
-    return false;
-  }
-  if (IGNEOUS_PLACEHOLDER_VALUES.has(value)) {
-    return false;
-  }
-  return true;
+function buildExProbeKey(settings: PluginSettings): string {
+  return [settings.ipb_member_id, settings.ipb_pass_hash, settings.igneous].join("|");
 }
 
-function readHeaderValue(headers: HttpTextResponseMeta["headers"], name: string): string {
-  const raw = headers[name.toLowerCase()];
-  if (Array.isArray(raw)) {
-    return String(raw[0] ?? "").trim();
-  }
-  return String(raw ?? "").trim();
-}
-
-function readSetCookiePairs(headers: HttpTextResponseMeta["headers"]): string[] {
-  const raw = headers["set-cookie"];
-  const setCookieEntries = Array.isArray(raw) ? raw : typeof raw === "string" ? [raw] : [];
-  const pairs: string[] = [];
-  for (const entry of setCookieEntries) {
-    const firstToken =
-      String(entry ?? "")
-        .split(";")[0]
-        ?.trim() ?? "";
-    const pair = splitCookiePair(firstToken);
-    if (!pair) {
-      continue;
+async function runExProbe(settings: PluginSettings): Promise<ExAuthProbeResult> {
+  const result = await probeExAccess({
+    memberId: settings.ipb_member_id,
+    passHash: settings.ipb_pass_hash,
+    forumCookie: settings.forumCookie,
+  });
+  if (result.status === "granted") {
+    if (result.igneous && result.igneous !== settings.igneous) {
+      await saveCookiePart(EH_IGNEOUS_CONFIG_KEY, result.igneous);
     }
-    pairs.push(`${pair.name}=${pair.value}`);
-  }
-  return pairs;
-}
-
-function mergeCookiePairs(baseCookie: string, pairs: string[]): string {
-  if (!pairs.length) {
-    return sanitizeForumCookie(baseCookie);
-  }
-  return sanitizeForumCookie([baseCookie, ...pairs].join("; "));
-}
-
-function resolveRedirectUrl(location: string, currentUrl: string): string {
-  const rawLocation = String(location ?? "").trim();
-  if (!rawLocation) {
-    return "";
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(rawLocation, currentUrl);
-  } catch {
-    return "";
-  }
-  if (parsed.protocol !== "https:") {
-    return "";
-  }
-  if (!EX_AUTH_REDIRECT_ALLOWED_HOSTS.has(parsed.hostname)) {
-    return "";
-  }
-  return parsed.toString();
-}
-
-async function tryResolveExhentaiIgneous(rawCookie: string): Promise<string> {
-  let currentCookie = sanitizeForumCookie(rawCookie);
-  if (!currentCookie) {
-    return currentCookie;
-  }
-
-  // 里站的 igneous 探测链要带上 JHenTai 的默认 cookie（`nw=1` / `datatags=1`），
-  // 否则服务端返回的跳转形态与预期不同。
-  const defaultCookie = DEFAULT_EH_COOKIE_PAIRS.join("; ");
-
-  let currentUrl = EX_BASE_URL;
-  for (let step = 0; step < EX_AUTH_REDIRECT_MAX_STEPS; step += 1) {
-    const response = await httpClient.getTextWithMeta(currentUrl, {
-      headers: { Cookie: `${defaultCookie}; ${currentCookie}` },
-    });
-
-    const setCookiePairs = readSetCookiePairs(response.headers);
-    currentCookie = mergeCookiePairs(currentCookie, setCookiePairs);
-
-    if (step === 0 && response.status === 200 && !response.data.trim()) {
-      exAccessDeniedCached = true;
-      return removeCookieNames(currentCookie, ["igneous"]);
-    }
-
-    if (hasUsableIgneous(currentCookie)) {
-      await saveCookiePart(EH_IGNEOUS_CONFIG_KEY, findCookieValue(currentCookie, "igneous"));
-      return currentCookie;
-    }
-
-    if (response.status !== 302) {
-      return currentCookie;
-    }
-
-    const nextUrl = resolveRedirectUrl(readHeaderValue(response.headers, "location"), currentUrl);
-    if (!nextUrl) {
-      return currentCookie;
-    }
-    currentUrl = nextUrl;
-  }
-
-  return currentCookie;
-}
-
-async function maybeRefreshExhentaiCookie(settings: PluginSettings): Promise<PluginSettings> {
-  const normalizedCookie = sanitizeForumCookie(settings.forumCookie);
-  if (settings.site !== "EX" || !normalizedCookie) {
-    return settings;
-  }
-
-  if (hasUsableIgneous(normalizedCookie)) {
-    return settings;
-  }
-  if (exAccessDeniedCached) {
+  } else if (result.status === "denied") {
     await saveCookiePart(EH_IGNEOUS_CONFIG_KEY, "");
-    return validateSettingsInput({ ...settings, igneous: "" });
   }
-  try {
-    const resolvedCookie = await tryResolveExhentaiIgneous(normalizedCookie);
-    return validateSettingsInput({
-      ...settings,
-      ipb_member_id: findCookieValue(resolvedCookie, "ipb_member_id") || settings.ipb_member_id,
-      ipb_pass_hash: findCookieValue(resolvedCookie, "ipb_pass_hash") || settings.ipb_pass_hash,
-      igneous: findCookieValue(resolvedCookie, "igneous"),
-    });
-  } catch (error) {
-    console.warn("[EH] EX igneous refresh failed", error);
-    return settings;
-  }
+  return result;
 }
 
-async function fallbackToEhIfExAccessDenied(settings: PluginSettings): Promise<PluginSettings> {
-  if (settings.site !== "EX" || !exAccessDeniedCached) {
-    return settings;
-  }
-
+async function fallbackToEh(
+  settings: PluginSettings,
+  message = "当前账号无法访问里站，已回退到表站",
+): Promise<PluginSettings> {
   try {
     await pluginConfig.save("site", "EH");
   } catch {
@@ -288,19 +174,107 @@ async function fallbackToEhIfExAccessDenied(settings: PluginSettings): Promise<P
   if (!exFallbackNotified) {
     exFallbackNotified = true;
     try {
-      await flutterTools.showToast({
-        message: "ehentai 无里站权限，已回退",
-        level: "warning",
-      });
+      await flutterTools.showToast({ message, level: "warning" });
     } catch {
       // ignore toast failure
     }
   }
 
-  return {
-    ...settings,
-    site: "EH",
-  };
+  const cleared: PluginSettings = { ...settings, site: "EH", igneous: "" };
+  return { ...cleared, forumCookie: buildForumCookie(cleared) };
+}
+
+/**
+ * 用户选择里站时先做一次权限探测（每个会话最多一次）：
+ * - igneous 有效：一次轻量校验即可，无额外握手；
+ * - igneous 失效/缺失：走现代 remoteapi/poni 握手换取新值；
+ * - 仍拿不到有效值：清空 igneous、落库 site=EH 并提示一次。
+ *
+ * 网络错误不判定为无权限，保留里站设置并做 60s 退避，避免启动时反复探测。
+ */
+export async function ensureExAccess(settings: PluginSettings): Promise<PluginSettings> {
+  if (settings.site !== "EX") {
+    return settings;
+  }
+
+  const key = buildExProbeKey(settings);
+  if (!settings.ipb_member_id || !settings.ipb_pass_hash) {
+    exAccessProbeState = { key, status: "denied" };
+    return fallbackToEh(settings, "未检测到登录账号，无法访问里站，已回退到表站");
+  }
+
+  const cached = exAccessProbeState;
+  if (cached && cached.key === key) {
+    return cached.status === "granted" ? settings : fallbackToEh(settings);
+  }
+  if (Date.now() < exProbeErrorBackoffUntil) {
+    return settings;
+  }
+
+  let result: ExAuthProbeResult;
+  try {
+    const inFlight = exAccessProbeInFlight;
+    if (inFlight && inFlight.key === key) {
+      result = await inFlight.promise;
+    } else {
+      const promise = runExProbe(settings);
+      exAccessProbeInFlight = { key, promise };
+      try {
+        result = await promise;
+      } finally {
+        exAccessProbeInFlight = null;
+      }
+    }
+  } catch (error) {
+    exProbeErrorBackoffUntil = Date.now() + EX_PROBE_ERROR_BACKOFF_MS;
+    console.warn("[EH] 里站权限探测失败，暂时保留里站设置", error);
+    return settings;
+  }
+
+  if (result.status === "granted") {
+    const nextIgneous = result.igneous || settings.igneous;
+    const granted: PluginSettings = {
+      ...settings,
+      igneous: nextIgneous,
+      forumCookie: buildForumCookie({ ...settings, igneous: nextIgneous }),
+    };
+    exAccessProbeState = { key: buildExProbeKey(granted), status: "granted" };
+    return granted;
+  }
+  if (result.status === "denied") {
+    exAccessProbeState = { key, status: "denied" };
+    return fallbackToEh(settings);
+  }
+
+  exProbeErrorBackoffUntil = Date.now() + EX_PROBE_ERROR_BACKOFF_MS;
+  console.warn("[EH] 里站权限探测失败，暂时保留里站设置", result.message);
+  return settings;
+}
+
+/**
+ * 会话中途里站返回空页（igneous 被服务端提前作废）时调用：
+ * 清掉缓存值并重新探测一次；有权限就换到新 igneous，没有就回退表站。
+ */
+export async function recoverExAccess(settings: PluginSettings): Promise<PluginSettings> {
+  await saveCookiePart(EH_IGNEOUS_CONFIG_KEY, "");
+  exAccessProbeState = null;
+  exAccessProbeInFlight = null;
+  exProbeErrorBackoffUntil = 0;
+  const cleared: PluginSettings = { ...settings, igneous: "" };
+  cleared.forumCookie = buildForumCookie(cleared);
+  return ensureExAccess(cleared);
+}
+
+/** 确认里站不可用（例如恢复后仍然空页），立即回退并缓存拒绝结果。 */
+export async function disableExAccess(settings: PluginSettings): Promise<PluginSettings> {
+  await saveCookiePart(EH_IGNEOUS_CONFIG_KEY, "");
+  const cleared: PluginSettings = { ...settings, igneous: "" };
+  exAccessProbeState = { key: buildExProbeKey(cleared), status: "denied" };
+  return fallbackToEh(cleared);
+}
+
+export function isBlankExResponse(site: SiteSetting, html: string): boolean {
+  return site === "EX" && !html.trim();
 }
 
 export function sanitizeForumCookie(rawCookie: unknown): string {
@@ -439,7 +413,9 @@ export async function saveCookiePart(key: string, rawValue: unknown): Promise<st
 }
 
 export function resetExAccessProbeCache(): void {
-  exAccessDeniedCached = false;
+  exAccessProbeState = null;
+  exAccessProbeInFlight = null;
+  exProbeErrorBackoffUntil = 0;
   exFallbackNotified = false;
 }
 
@@ -544,9 +520,8 @@ export async function readSettings(
   }
 
   if (!options?.skipExProbe) {
-    settings = await maybeRefreshExhentaiCookie(settings);
+    settings = await ensureExAccess(settings);
     settings = { ...settings, forumCookie: buildForumCookie(settings) };
-    settings = await fallbackToEhIfExAccessDenied(settings);
   }
 
   return {

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, rs, test } from "@rstest/core";
 import type { NativeApi } from "breeze-plugin-kit";
+import { pluginConfig } from "breeze-plugin-kit";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DEFERRED_IMAGE_PATH } from "../src/domain/constants";
@@ -11,6 +12,7 @@ import {
   setEhentaiForumCookie,
 } from "../src/index";
 import { httpClient } from "../src/network/client";
+import { resetExAccessProbeCache } from "../src/services/settings.service";
 
 function fixture(name: string): string {
   return readFileSync(join(import.meta.dirname, "fixtures", name), "utf-8");
@@ -18,6 +20,13 @@ function fixture(name: string): string {
 
 describe("site routing behavior", () => {
   beforeEach(() => {
+    resetExAccessProbeCache();
+    rs.spyOn(pluginConfig, "load").mockImplementation(async (_key, fallback) => fallback ?? "");
+    rs.spyOn(httpClient, "getTextWithMeta").mockResolvedValue({
+      status: 200,
+      data: "<html>ok</html>",
+      headers: {},
+    });
     globalThis.native = {
       put: rs.fn<NativeApi["put"]>().mockResolvedValue(99),
     } as unknown as NativeApi;
@@ -51,7 +60,7 @@ describe("site routing behavior", () => {
       comicId: "123456/abcdef",
       extern: {
         site: "EX",
-        forumCookie: "ipb_member_id=1; igneous=stale",
+        forumCookie: "ipb_member_id=1; ipb_pass_hash=2; igneous=stale",
       },
     });
 
@@ -74,7 +83,7 @@ describe("site routing behavior", () => {
       comicId: "123456/abcdef",
       extern: {
         site: "EX",
-        forumCookie: "ipb_member_id=1; igneous=stale",
+        forumCookie: "ipb_member_id=1; ipb_pass_hash=2; igneous=stale",
       },
     });
 
@@ -105,7 +114,7 @@ describe("site routing behavior", () => {
       url: deferred.toString(),
       extern: {
         site: "EX",
-        forumCookie: "ipb_member_id=1; igneous=stale",
+        forumCookie: "ipb_member_id=1; ipb_pass_hash=2; igneous=stale",
         href: "https://exhentai.org/s/a1/123-1",
       },
     });
@@ -117,7 +126,7 @@ describe("site routing behavior", () => {
     expect(getBytesSpy).toHaveBeenCalledWith("https://ehgt.org/full/1.jpg", undefined, {
       headers: {
         // 与 JHenTai 对齐：默认带上 nw=1 / datatags=1，用户 cookie 叠加在后。
-        Cookie: "nw=1; datatags=1; ipb_member_id=1; igneous=stale",
+        Cookie: "nw=1; datatags=1; ipb_member_id=1; ipb_pass_hash=2; igneous=stale",
       },
     });
   });
@@ -140,7 +149,7 @@ describe("site routing behavior", () => {
       comicId: "123456/abcdef",
       extern: {
         site: "EX",
-        forumCookie: "ipb_member_id=1; igneous=stale",
+        forumCookie: "ipb_member_id=1; ipb_pass_hash=2; igneous=stale",
         ehUnavailable: true,
       },
     });
@@ -172,7 +181,7 @@ describe("site routing behavior", () => {
       url: deferred.toString(),
       extern: {
         site: "EX",
-        forumCookie: "ipb_member_id=1; igneous=stale",
+        forumCookie: "ipb_member_id=1; ipb_pass_hash=2; igneous=stale",
         ehUnavailable: true,
         href: "https://exhentai.org/s/a1/123-1",
       },

@@ -5,7 +5,12 @@ import { httpClient } from "../network/client";
 import { buildSearchEndpoint, buildSearchNavigationEndpoint } from "../network/endpoints";
 import { parseSearchPage } from "../parsers/search.parser";
 import { asRecord, normalizeKeyword, normalizePage } from "../utils/guards";
-import { buildRequestConfig } from "./settings.service";
+import {
+  buildRequestConfig,
+  disableExAccess,
+  isBlankExResponse,
+  recoverExAccess,
+} from "./settings.service";
 
 function toEnabledFlag(value: unknown): "on" | undefined {
   if (value === true) {
@@ -152,17 +157,29 @@ export async function searchComicService(
   // 书签跳转回放：跳转那一次请求的 payload 顶层带 isSearchAggregate=true，
   // 直抓 extern 里记下的 currentUrl（当前页实际 URL）；平时走 nextUrl 链
   // （翻页）或关键词拼 URL（首屏）。标志只读顶层，不进 extern。
-  const endpoint =
-    isSearchAggregate && currentUrlFromExtern
-      ? buildSearchNavigationEndpoint(currentUrlFromExtern, settings.site)
-      : page > 1 && nextUrlFromExtern
-        ? buildSearchNavigationEndpoint(nextUrlFromExtern, settings.site)
-        : buildSearchEndpoint(keyword, page, settings.site, advancedQuery);
+  let activeSettings = settings;
+  let endpoint = "";
+  let html = "";
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    endpoint =
+      isSearchAggregate && currentUrlFromExtern
+        ? buildSearchNavigationEndpoint(currentUrlFromExtern, activeSettings.site)
+        : page > 1 && nextUrlFromExtern
+          ? buildSearchNavigationEndpoint(nextUrlFromExtern, activeSettings.site)
+          : buildSearchEndpoint(keyword, page, activeSettings.site, advancedQuery);
 
-  const requestConfig = buildRequestConfig(settings);
-  const html = requestConfig
-    ? await httpClient.getText(endpoint, requestConfig)
-    : await httpClient.getText(endpoint);
+    const requestConfig = buildRequestConfig(activeSettings);
+    html = requestConfig
+      ? await httpClient.getText(endpoint, requestConfig)
+      : await httpClient.getText(endpoint);
+
+    if (!isBlankExResponse(activeSettings.site, html)) {
+      break;
+    }
+    // 里站返回空页 = igneous 已被服务端作废：先尝试换新值，仍不行就回退表站。
+    activeSettings =
+      attempt === 0 ? await recoverExAccess(activeSettings) : await disableExAccess(activeSettings);
+  }
   const parsed = parseSearchPage(html);
 
   return mapSearchResult({ ...payload, page, extern }, parsed, endpoint);
