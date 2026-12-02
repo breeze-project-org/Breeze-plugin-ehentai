@@ -1,12 +1,19 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, test, rs } from "@rstest/core";
+import { afterEach, beforeEach, describe, expect, test, rs } from "@rstest/core";
+import { pluginConfig } from "breeze-plugin-kit";
 import { getAdvancedSearchScheme, searchComic } from "../src/index";
 import { httpClient } from "../src/network/client";
+import { resetExAccessProbeCache } from "../src/services/settings.service";
 
 function fixture(name: string): string {
   return readFileSync(join(import.meta.dirname, "fixtures", name), "utf-8");
 }
+
+beforeEach(() => {
+  resetExAccessProbeCache();
+  rs.spyOn(pluginConfig, "load").mockImplementation(async (_key, fallback) => fallback ?? "");
+});
 
 afterEach(() => {
   rs.restoreAllMocks();
@@ -161,6 +168,66 @@ describe("search contract", () => {
     const result = await searchComic({ keyword: "test", extern: { site: "EX" } });
     expect(result.data.items[0].cover.url).toBe("https://ehgt.org/t/aa/bb/cc.jpg");
     expect(result.data.items[0].cover.path).toBe("3881537-23cc1145f4.jpg");
+  });
+
+  test("test_searchComic_ex_blank_page_refreshes_igneous_and_retries", async () => {
+    const metaSpy = rs.spyOn(httpClient, "getTextWithMeta");
+    metaSpy
+      .mockResolvedValueOnce({ status: 200, data: "<html>ok</html>", headers: {} })
+      .mockResolvedValueOnce({
+        status: 302,
+        data: "",
+        headers: { location: "https://forums.e-hentai.org/remoteapi.php?ex=token" },
+      })
+      .mockResolvedValueOnce({
+        status: 302,
+        data: "",
+        headers: { location: "https://exhentai.org/?poni=token" },
+      })
+      .mockResolvedValueOnce({
+        status: 302,
+        data: "",
+        headers: {
+          location: "https://exhentai.org/",
+          "set-cookie": ["ipb_member_id=1; path=/", "ipb_pass_hash=2; path=/"],
+        },
+      })
+      .mockResolvedValueOnce({
+        status: 200,
+        data: "",
+        headers: { "set-cookie": ["igneous=fresh12345678901; path=/"] },
+      });
+
+    const getTextSpy = rs.spyOn(httpClient, "getText");
+    getTextSpy.mockResolvedValueOnce("");
+    getTextSpy.mockResolvedValueOnce(fixture("search.html"));
+
+    const result = await searchComic({
+      keyword: "test",
+      extern: {
+        site: "EX",
+        forumCookie: "ipb_member_id=1; ipb_pass_hash=2; igneous=stale; sk=session123",
+        languages: ["chinese"],
+      },
+    });
+
+    expect(result.data.items).toHaveLength(1);
+    expect(getTextSpy).toHaveBeenCalledTimes(2);
+    for (const [requestUrl] of getTextSpy.mock.calls) {
+      expect(new URL(String(requestUrl)).searchParams.get("f_search")).toBe("test l:chinese$");
+    }
+    expect(String(getTextSpy.mock.calls[0]?.[0] ?? "")).toContain(
+      "https://exhentai.org/?f_search=test",
+    );
+    expect(String(getTextSpy.mock.calls[1]?.[0] ?? "")).toContain(
+      "https://exhentai.org/?f_search=test",
+    );
+    const retryConfig = getTextSpy.mock.calls[1]?.[1] as
+      | { headers?: Record<string, string> }
+      | undefined;
+    expect(String(retryConfig?.headers?.Cookie ?? "")).toContain("igneous=fresh12345678901");
+    expect(String(retryConfig?.headers?.Cookie ?? "")).toContain("sk=session123");
+    expect(metaSpy).toHaveBeenCalledTimes(5);
   });
 
   test("test_searchComic_searchnav_dnext_anchor_marks_has_more", async () => {

@@ -31,6 +31,10 @@ export type PluginSettings = {
   ipb_member_id: string;
   ipb_pass_hash: string;
   igneous: string;
+  /** 网页端会话 cookie；有它服务端才会应用 My Tags 的 Hidden/软权重过滤。 */
+  sk: string;
+  /** `sk` 所属站点；与当前 site 不一致时视为未获取。 */
+  skSite: SiteSetting | "";
   forumCookie: string;
   /** 墙内 IP 直连（域名前置）开关。 */
   directConnect: boolean;

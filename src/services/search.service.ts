@@ -7,7 +7,13 @@ import { buildSearchEndpoint, buildSearchNavigationEndpoint } from "../network/e
 import { parseSearchPage } from "../parsers/search.parser";
 import { asRecord, normalizeKeyword, normalizePage } from "../utils/guards";
 import { searchLanguageOptions } from "../utils/tag-translation";
-import { buildRequestConfig } from "./settings.service";
+import {
+  buildRequestConfig,
+  disableExAccess,
+  ensureSkCookie,
+  isBlankExResponse,
+  recoverExAccess,
+} from "./settings.service";
 
 function toEnabledFlag(value: unknown): "on" | undefined {
   if (value === true) {
@@ -177,25 +183,35 @@ export async function searchComicService(
   // 书签跳转回放：跳转那一次请求的 payload 顶层带 isSearchAggregate=true，
   // 直抓 extern 里记下的 currentUrl（当前页实际 URL）；平时走 nextUrl 链
   // （翻页）或关键词拼 URL（首屏）。标志只读顶层，不进 extern。
-  const endpoint =
-    isSearchAggregate && currentUrlFromExtern
-      ? buildSearchNavigationEndpoint(currentUrlFromExtern, settings.site)
-      : page > 1 && nextUrlFromExtern
-        ? buildSearchNavigationEndpoint(nextUrlFromExtern, settings.site)
-        : buildSearchEndpoint(
-            buildSearchKeyword(
-              payload.keyword,
-              readSearchLanguages(pickValue(extern, payloadMap, "languages")),
-            ),
-            page,
-            settings.site,
-            advancedQuery,
-          );
+  const navigationUrl =
+    (isSearchAggregate && currentUrlFromExtern) || (page > 1 && nextUrlFromExtern);
+  const keyword = navigationUrl
+    ? ""
+    : buildSearchKeyword(
+        payload.keyword,
+        readSearchLanguages(pickValue(extern, payloadMap, "languages")),
+      );
+  let activeSettings = await ensureSkCookie(settings);
+  let endpoint = "";
+  let html = "";
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    endpoint = navigationUrl
+      ? buildSearchNavigationEndpoint(navigationUrl, activeSettings.site)
+      : buildSearchEndpoint(keyword, page, activeSettings.site, advancedQuery);
 
-  const requestConfig = buildRequestConfig(settings);
-  const html = requestConfig
-    ? await httpClient.getText(endpoint, requestConfig)
-    : await httpClient.getText(endpoint);
+    const requestConfig = buildRequestConfig(activeSettings);
+    html = requestConfig
+      ? await httpClient.getText(endpoint, requestConfig)
+      : await httpClient.getText(endpoint);
+
+    if (!isBlankExResponse(activeSettings.site, html)) {
+      break;
+    }
+    // 里站返回空页 = igneous 已被服务端作废：先尝试换新值，仍不行就回退表站。
+    const recovered =
+      attempt === 0 ? await recoverExAccess(activeSettings) : await disableExAccess(activeSettings);
+    activeSettings = await ensureSkCookie(recovered);
+  }
   const parsed = parseSearchPage(html);
 
   return mapSearchResult({ ...payload, page, extern }, parsed, endpoint);

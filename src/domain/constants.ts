@@ -2,7 +2,7 @@ export const PLUGIN_SOURCE = "ehentai";
 export const PLUGIN_UUID = "dba2a6cf-c495-4416-accf-c29263ab4016";
 export const PLUGIN_NAME = "e-hentai";
 export const PLUGIN_DESCRIPTION = "e-hentai minimal reader plugin";
-export const PLUGIN_VERSION = "0.1.10";
+export const PLUGIN_VERSION = "0.1.11";
 export const PLUGIN_ICON_URL = "";
 export const PLUGIN_HOME = "https://github.com/breeze-project-org/Breeze-plugin-ehentai";
 export const PLUGIN_UPDATE_URL =
@@ -24,6 +24,10 @@ export const EH_FORUM_COOKIE_CONFIG_KEY = "forumCookie";
 export const EH_MEMBER_ID_CONFIG_KEY = "ipb_member_id";
 export const EH_PASS_HASH_CONFIG_KEY = "ipb_pass_hash";
 export const EH_IGNEOUS_CONFIG_KEY = "igneous";
+/** e-hentai / exhentai 的会话 cookie；网页端 My Tags（Hidden/软权重）过滤依赖它。 */
+export const EH_SK_CONFIG_KEY = "sk";
+/** `sk` 所属站点；换站后必须重新获取，不能把表站会话发给里站。 */
+export const EH_SK_SITE_CONFIG_KEY = "skSite";
 export const EH_DIRECT_CONNECT_CONFIG_KEY = "directConnect";
 export const EH_DIRECT_CUSTOM_IPS_CONFIG_KEY = "directCustomIps";
 export const EH_DIRECT_PROBE_CACHE_CONFIG_KEY = "directProbeCache";
@@ -54,6 +58,8 @@ export const DEFAULT_SETTINGS = {
   ipb_member_id: "",
   ipb_pass_hash: "",
   igneous: "",
+  sk: "",
+  skSite: "",
   forumCookie: "",
   /**
    * 墙内 IP 直连（域名前置）默认关闭。

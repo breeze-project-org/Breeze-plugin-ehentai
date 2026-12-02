@@ -64,10 +64,13 @@ describe("cookie setters", () => {
 
   test("setEhentaiForumCookie_splits_cookie_into_parts_and_clears_igneous", async () => {
     const saveSpy = rs.spyOn(pluginConfig, "save").mockResolvedValue("");
+    rs.spyOn(pluginConfig, "load").mockImplementation(async (key, fallback = "") =>
+      key === "site" ? "EH" : fallback,
+    );
 
     const result = await setEhentaiForumCookie({
       key: "forumCookie",
-      value: "ipb_member_id=1; ipb_pass_hash=2; igneous=stale; cf_clearance=xyz",
+      value: "ipb_member_id=1; ipb_pass_hash=2; igneous=stale; cf_clearance=xyz; sk=sess123",
     });
 
     const patch = (result.data as Record<string, unknown>).valuesPatch as Record<string, string>;
@@ -77,6 +80,8 @@ describe("cookie setters", () => {
     expect(saveSpy).toHaveBeenCalledWith("ipb_member_id", "1");
     expect(saveSpy).toHaveBeenCalledWith("ipb_pass_hash", "2");
     expect(saveSpy).toHaveBeenCalledWith("igneous", "");
+    expect(saveSpy).toHaveBeenCalledWith("sk", "sess123");
+    expect(saveSpy).toHaveBeenCalledWith("skSite", "EH");
   });
 
   test("init_migrates_legacy_forum_cookie_when_all_new_parts_are_empty", async () => {

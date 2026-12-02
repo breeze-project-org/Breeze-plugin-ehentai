@@ -8,11 +8,13 @@ import {
   EH_IGNEOUS_CONFIG_KEY,
   EH_MEMBER_ID_CONFIG_KEY,
   EH_PASS_HASH_CONFIG_KEY,
-  EX_BASE_URL,
+  EH_SK_CONFIG_KEY,
+  EH_SK_SITE_CONFIG_KEY,
 } from "../domain/constants";
-import type { PluginSettings } from "../domain/types";
+import type { PluginSettings, SiteSetting } from "../domain/types";
 import { mapSettingsBundle } from "../mappers/settings.mapper";
-import { httpClient, type HttpTextResponseMeta } from "../network/client";
+import { probeExAccess, type ExAuthProbeResult } from "../network/ex-auth";
+import { fetchSkCookie } from "../network/sk-auth";
 import {
   applyProbeCache,
   describeFrontingStatus,
@@ -30,12 +32,19 @@ import { asRecord, validateSettingsInput } from "../utils/guards";
 import { compareVersions, getAppVersionCached, supportsFrontingVersion } from "../utils/version";
 
 const COOKIE_NAME_BLACKLIST = new Set(["cf_clearance"]);
-const EX_AUTH_REDIRECT_ALLOWED_HOSTS = new Set(["exhentai.org", "forums.e-hentai.org"]);
-const EX_AUTH_REDIRECT_MAX_STEPS = 6;
-const IGNEOUS_PLACEHOLDER_VALUES = new Set(["mystery"]);
+const EX_PROBE_ERROR_BACKOFF_MS = 60_000;
+const SK_CAPTURE_ERROR_BACKOFF_MS = 60_000;
 
-let exAccessDeniedCached = false;
+type ExAccessProbeState = { key: string; status: "granted" | "denied" };
+
+let exAccessProbeState: ExAccessProbeState | null = null;
+let exAccessProbeInFlight: { key: string; promise: Promise<ExAuthProbeResult> } | null = null;
+let exProbeErrorBackoffUntil = 0;
 let exFallbackNotified = false;
+
+let skMemo: { key: string; sk: string } | null = null;
+const skCaptureInFlight = new Map<string, Promise<string>>();
+const skCaptureBlockedUntil = new Map<string, number>();
 
 function decodeConfigString(raw: unknown, fallback = ""): string {
   if (raw === undefined || raw === null) {
@@ -140,145 +149,30 @@ export function findCookieValue(rawCookie: string, name: string): string {
   return "";
 }
 
-function hasUsableIgneous(rawCookie: string): boolean {
-  const value = findCookieValue(rawCookie, "igneous").trim().toLowerCase();
-  if (!value) {
-    return false;
-  }
-  if (IGNEOUS_PLACEHOLDER_VALUES.has(value)) {
-    return false;
-  }
-  return true;
+function buildExProbeKey(settings: PluginSettings): string {
+  return [settings.ipb_member_id, settings.ipb_pass_hash, settings.igneous].join("|");
 }
 
-function readHeaderValue(headers: HttpTextResponseMeta["headers"], name: string): string {
-  const raw = headers[name.toLowerCase()];
-  if (Array.isArray(raw)) {
-    return String(raw[0] ?? "").trim();
-  }
-  return String(raw ?? "").trim();
-}
-
-function readSetCookiePairs(headers: HttpTextResponseMeta["headers"]): string[] {
-  const raw = headers["set-cookie"];
-  const setCookieEntries = Array.isArray(raw) ? raw : typeof raw === "string" ? [raw] : [];
-  const pairs: string[] = [];
-  for (const entry of setCookieEntries) {
-    const firstToken =
-      String(entry ?? "")
-        .split(";")[0]
-        ?.trim() ?? "";
-    const pair = splitCookiePair(firstToken);
-    if (!pair) {
-      continue;
+async function runExProbe(settings: PluginSettings): Promise<ExAuthProbeResult> {
+  const result = await probeExAccess({
+    memberId: settings.ipb_member_id,
+    passHash: settings.ipb_pass_hash,
+    forumCookie: settings.forumCookie,
+  });
+  if (result.status === "granted") {
+    if (result.igneous && result.igneous !== settings.igneous) {
+      await saveCookiePart(EH_IGNEOUS_CONFIG_KEY, result.igneous);
     }
-    pairs.push(`${pair.name}=${pair.value}`);
-  }
-  return pairs;
-}
-
-function mergeCookiePairs(baseCookie: string, pairs: string[]): string {
-  if (!pairs.length) {
-    return sanitizeForumCookie(baseCookie);
-  }
-  return sanitizeForumCookie([baseCookie, ...pairs].join("; "));
-}
-
-function resolveRedirectUrl(location: string, currentUrl: string): string {
-  const rawLocation = String(location ?? "").trim();
-  if (!rawLocation) {
-    return "";
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(rawLocation, currentUrl);
-  } catch {
-    return "";
-  }
-  if (parsed.protocol !== "https:") {
-    return "";
-  }
-  if (!EX_AUTH_REDIRECT_ALLOWED_HOSTS.has(parsed.hostname)) {
-    return "";
-  }
-  return parsed.toString();
-}
-
-async function tryResolveExhentaiIgneous(rawCookie: string): Promise<string> {
-  let currentCookie = sanitizeForumCookie(rawCookie);
-  if (!currentCookie) {
-    return currentCookie;
-  }
-
-  // 里站的 igneous 探测链要带上 JHenTai 的默认 cookie（`nw=1` / `datatags=1`），
-  // 否则服务端返回的跳转形态与预期不同。
-  const defaultCookie = DEFAULT_EH_COOKIE_PAIRS.join("; ");
-
-  let currentUrl = EX_BASE_URL;
-  for (let step = 0; step < EX_AUTH_REDIRECT_MAX_STEPS; step += 1) {
-    const response = await httpClient.getTextWithMeta(currentUrl, {
-      headers: { Cookie: `${defaultCookie}; ${currentCookie}` },
-    });
-
-    const setCookiePairs = readSetCookiePairs(response.headers);
-    currentCookie = mergeCookiePairs(currentCookie, setCookiePairs);
-
-    if (step === 0 && response.status === 200 && !response.data.trim()) {
-      exAccessDeniedCached = true;
-      return removeCookieNames(currentCookie, ["igneous"]);
-    }
-
-    if (hasUsableIgneous(currentCookie)) {
-      await saveCookiePart(EH_IGNEOUS_CONFIG_KEY, findCookieValue(currentCookie, "igneous"));
-      return currentCookie;
-    }
-
-    if (response.status !== 302) {
-      return currentCookie;
-    }
-
-    const nextUrl = resolveRedirectUrl(readHeaderValue(response.headers, "location"), currentUrl);
-    if (!nextUrl) {
-      return currentCookie;
-    }
-    currentUrl = nextUrl;
-  }
-
-  return currentCookie;
-}
-
-async function maybeRefreshExhentaiCookie(settings: PluginSettings): Promise<PluginSettings> {
-  const normalizedCookie = sanitizeForumCookie(settings.forumCookie);
-  if (settings.site !== "EX" || !normalizedCookie) {
-    return settings;
-  }
-
-  if (hasUsableIgneous(normalizedCookie)) {
-    return settings;
-  }
-  if (exAccessDeniedCached) {
+  } else if (result.status === "denied") {
     await saveCookiePart(EH_IGNEOUS_CONFIG_KEY, "");
-    return validateSettingsInput({ ...settings, igneous: "" });
   }
-  try {
-    const resolvedCookie = await tryResolveExhentaiIgneous(normalizedCookie);
-    return validateSettingsInput({
-      ...settings,
-      ipb_member_id: findCookieValue(resolvedCookie, "ipb_member_id") || settings.ipb_member_id,
-      ipb_pass_hash: findCookieValue(resolvedCookie, "ipb_pass_hash") || settings.ipb_pass_hash,
-      igneous: findCookieValue(resolvedCookie, "igneous"),
-    });
-  } catch (error) {
-    console.warn("[EH] EX igneous refresh failed", error);
-    return settings;
-  }
+  return result;
 }
 
-async function fallbackToEhIfExAccessDenied(settings: PluginSettings): Promise<PluginSettings> {
-  if (settings.site !== "EX" || !exAccessDeniedCached) {
-    return settings;
-  }
-
+async function fallbackToEh(
+  settings: PluginSettings,
+  message = "当前账号无法访问里站，已回退到表站",
+): Promise<PluginSettings> {
   try {
     await pluginConfig.save("site", "EH");
   } catch {
@@ -288,19 +182,111 @@ async function fallbackToEhIfExAccessDenied(settings: PluginSettings): Promise<P
   if (!exFallbackNotified) {
     exFallbackNotified = true;
     try {
-      await flutterTools.showToast({
-        message: "ehentai 无里站权限，已回退",
-        level: "warning",
-      });
+      await flutterTools.showToast({ message, level: "warning" });
     } catch {
       // ignore toast failure
     }
   }
 
-  return {
-    ...settings,
-    site: "EH",
-  };
+  const cleared: PluginSettings = { ...settings, site: "EH", igneous: "" };
+  if (cleared.sk && cleared.skSite !== "EH") {
+    cleared.sk = "";
+    cleared.skSite = "";
+  }
+  return { ...cleared, forumCookie: buildForumCookie(cleared) };
+}
+
+/**
+ * 用户选择里站时先做一次权限探测（每个会话最多一次）：
+ * - igneous 有效：一次轻量校验即可，无额外握手；
+ * - igneous 失效/缺失：走现代 remoteapi/poni 握手换取新值；
+ * - 仍拿不到有效值：清空 igneous、落库 site=EH 并提示一次。
+ *
+ * 网络错误不判定为无权限，保留里站设置并做 60s 退避，避免启动时反复探测。
+ */
+export async function ensureExAccess(settings: PluginSettings): Promise<PluginSettings> {
+  if (settings.site !== "EX") {
+    return settings;
+  }
+
+  const key = buildExProbeKey(settings);
+  if (!settings.ipb_member_id || !settings.ipb_pass_hash) {
+    exAccessProbeState = { key, status: "denied" };
+    return fallbackToEh(settings, "未检测到登录账号，无法访问里站，已回退到表站");
+  }
+
+  const cached = exAccessProbeState;
+  if (cached && cached.key === key) {
+    return cached.status === "granted" ? settings : fallbackToEh(settings);
+  }
+  if (Date.now() < exProbeErrorBackoffUntil) {
+    return settings;
+  }
+
+  let result: ExAuthProbeResult;
+  try {
+    const inFlight = exAccessProbeInFlight;
+    if (inFlight && inFlight.key === key) {
+      result = await inFlight.promise;
+    } else {
+      const promise = runExProbe(settings);
+      exAccessProbeInFlight = { key, promise };
+      try {
+        result = await promise;
+      } finally {
+        exAccessProbeInFlight = null;
+      }
+    }
+  } catch (error) {
+    exProbeErrorBackoffUntil = Date.now() + EX_PROBE_ERROR_BACKOFF_MS;
+    console.warn("[EH] 里站权限探测失败，暂时保留里站设置", error);
+    return settings;
+  }
+
+  if (result.status === "granted") {
+    const nextIgneous = result.igneous || settings.igneous;
+    const granted: PluginSettings = {
+      ...settings,
+      igneous: nextIgneous,
+      forumCookie: buildForumCookie({ ...settings, igneous: nextIgneous }),
+    };
+    exAccessProbeState = { key: buildExProbeKey(granted), status: "granted" };
+    return granted;
+  }
+  if (result.status === "denied") {
+    exAccessProbeState = { key, status: "denied" };
+    return fallbackToEh(settings);
+  }
+
+  exProbeErrorBackoffUntil = Date.now() + EX_PROBE_ERROR_BACKOFF_MS;
+  console.warn("[EH] 里站权限探测失败，暂时保留里站设置", result.message);
+  return settings;
+}
+
+/**
+ * 会话中途里站返回空页（igneous 被服务端提前作废）时调用：
+ * 清掉缓存值并重新探测一次；有权限就换到新 igneous，没有就回退表站。
+ */
+export async function recoverExAccess(settings: PluginSettings): Promise<PluginSettings> {
+  await saveCookiePart(EH_IGNEOUS_CONFIG_KEY, "");
+  exAccessProbeState = null;
+  exAccessProbeInFlight = null;
+  exProbeErrorBackoffUntil = 0;
+  const cleared: PluginSettings = { ...settings, igneous: "" };
+  cleared.forumCookie = buildForumCookie(cleared);
+  return ensureExAccess(cleared);
+}
+
+/** 确认里站不可用（例如恢复后仍然空页），立即回退并缓存拒绝结果。 */
+export async function disableExAccess(settings: PluginSettings): Promise<PluginSettings> {
+  await saveCookiePart(EH_IGNEOUS_CONFIG_KEY, "");
+  const cleared: PluginSettings = { ...settings, igneous: "" };
+  exAccessProbeState = { key: buildExProbeKey(cleared), status: "denied" };
+  return fallbackToEh(cleared);
+}
+
+export function isBlankExResponse(site: SiteSetting, html: string): boolean {
+  return site === "EX" && !html.trim();
 }
 
 export function sanitizeForumCookie(rawCookie: unknown): string {
@@ -419,11 +405,13 @@ export function buildForumCookie(parts: {
   ipb_member_id?: string;
   ipb_pass_hash?: string;
   igneous?: string;
+  sk?: string;
 }): string {
   const pairs = [
     parts.ipb_member_id ? `ipb_member_id=${parts.ipb_member_id}` : "",
     parts.ipb_pass_hash ? `ipb_pass_hash=${parts.ipb_pass_hash}` : "",
     parts.igneous ? `igneous=${parts.igneous}` : "",
+    parts.sk ? `sk=${parts.sk}` : "",
   ].filter(Boolean);
   return sanitizeForumCookie(pairs.join("; "));
 }
@@ -438,8 +426,110 @@ export async function saveCookiePart(key: string, rawValue: unknown): Promise<st
   return value;
 }
 
+function buildSkCaptureKey(settings: PluginSettings): string {
+  return [settings.site, settings.ipb_member_id, settings.ipb_pass_hash].join("|");
+}
+
+function withSkCookie(settings: PluginSettings, sk: string): PluginSettings {
+  return {
+    ...settings,
+    sk,
+    skSite: settings.site,
+    forumCookie: buildForumCookie({ ...settings, sk }),
+  };
+}
+
+export function resetSkCookieState(): void {
+  skMemo = null;
+  skCaptureInFlight.clear();
+  skCaptureBlockedUntil.clear();
+}
+
+export async function clearSkCookie(): Promise<void> {
+  resetSkCookieState();
+  await Promise.all([
+    saveCookiePart(EH_SK_CONFIG_KEY, ""),
+    saveCookiePart(EH_SK_SITE_CONFIG_KEY, ""),
+  ]);
+}
+
+/**
+ * 网页端只有在请求带上 `sk` 时才会按账号的 My Tags（Hidden/软权重）过滤；
+ * 仅靠 ipb_member_id/ipb_pass_hash 服务端不会应用过滤。首次搜索/列表时用
+ * 登录态访问 /mytags 换一个 sk，成功即落库并挂到后续请求上。
+ *
+ * 失败按 60s 退避，避免每次翻页都打一次 /mytags；网络错误不影响原请求。
+ */
+export async function ensureSkCookie(settings: PluginSettings): Promise<PluginSettings> {
+  if (settings.sk && settings.skSite === settings.site) {
+    return settings;
+  }
+
+  let next = settings;
+  if (next.sk) {
+    next = {
+      ...next,
+      sk: "",
+      skSite: "",
+      forumCookie: buildForumCookie({ ...next, sk: "" }),
+    };
+  }
+
+  if (!next.ipb_member_id || !next.ipb_pass_hash) {
+    return next;
+  }
+
+  const key = buildSkCaptureKey(next);
+  if (skMemo?.key === key) {
+    return withSkCookie(next, skMemo.sk);
+  }
+  if (Date.now() < (skCaptureBlockedUntil.get(key) ?? 0)) {
+    return next;
+  }
+
+  let inFlight = skCaptureInFlight.get(key);
+  if (!inFlight) {
+    inFlight = fetchSkCookie({
+      site: next.site,
+      memberId: next.ipb_member_id,
+      passHash: next.ipb_pass_hash,
+      igneous: next.igneous,
+    }).finally(() => {
+      skCaptureInFlight.delete(key);
+    });
+    skCaptureInFlight.set(key, inFlight);
+  }
+
+  let sk = "";
+  try {
+    sk = await inFlight;
+  } catch (error) {
+    console.warn("[EH] 获取网页会话 sk 失败，暂时按未过滤处理", error);
+  }
+
+  if (!sk) {
+    skCaptureBlockedUntil.set(key, Date.now() + SK_CAPTURE_ERROR_BACKOFF_MS);
+    return next;
+  }
+
+  skMemo = { key, sk };
+  skCaptureBlockedUntil.delete(key);
+  await Promise.all([
+    saveCookiePart(EH_SK_CONFIG_KEY, sk),
+    saveCookiePart(EH_SK_SITE_CONFIG_KEY, next.site),
+  ]);
+  return withSkCookie(next, sk);
+}
+
+export async function readConfiguredSite(): Promise<SiteSetting> {
+  const raw = await loadConfigString("site", DEFAULT_SETTINGS.site);
+  return String(raw ?? "").trim().toUpperCase() === "EX" ? "EX" : "EH";
+}
+
 export function resetExAccessProbeCache(): void {
-  exAccessDeniedCached = false;
+  exAccessProbeState = null;
+  exAccessProbeInFlight = null;
+  exProbeErrorBackoffUntil = 0;
   exFallbackNotified = false;
 }
 
@@ -495,6 +585,8 @@ export async function readSettings(
     storedMemberId,
     storedPassHash,
     storedIgneous,
+    storedSk,
+    storedSkSite,
     storedDirectConnect,
     storedDirectCustomIps,
   ] = await Promise.all([
@@ -503,6 +595,8 @@ export async function readSettings(
     loadConfigString(EH_MEMBER_ID_CONFIG_KEY, DEFAULT_SETTINGS.ipb_member_id),
     loadConfigString(EH_PASS_HASH_CONFIG_KEY, DEFAULT_SETTINGS.ipb_pass_hash),
     loadConfigString(EH_IGNEOUS_CONFIG_KEY, DEFAULT_SETTINGS.igneous),
+    loadConfigString(EH_SK_CONFIG_KEY, DEFAULT_SETTINGS.sk),
+    loadConfigString(EH_SK_SITE_CONFIG_KEY, DEFAULT_SETTINGS.skSite),
     loadConfigString(EH_DIRECT_CONNECT_CONFIG_KEY, String(DEFAULT_SETTINGS.directConnect)),
     loadConfigString(EH_DIRECT_CUSTOM_IPS_CONFIG_KEY, DEFAULT_SETTINGS.directCustomIps),
   ]);
@@ -516,11 +610,26 @@ export async function readSettings(
     ipb_member_id: readExternString(externMap, EH_MEMBER_ID_CONFIG_KEY) || storedMemberId,
     ipb_pass_hash: readExternString(externMap, EH_PASS_HASH_CONFIG_KEY) || storedPassHash,
     igneous: readExternString(externMap, EH_IGNEOUS_CONFIG_KEY) || storedIgneous,
+    sk: "",
+    skSite: "" as SiteSetting | "",
     directConnect:
       externMap.directConnect !== undefined ? externMap.directConnect : storedDirectConnect,
     directCustomIps:
       readExternString(externMap, EH_DIRECT_CUSTOM_IPS_CONFIG_KEY) || storedDirectCustomIps,
   };
+
+  // sk 与站点绑定：表站会话不能发给里站，反之亦然。
+  const requestedSite: SiteSetting = merged.site === "EX" ? "EX" : "EH";
+  // 只有 sk 与当前凭据属于同一份配置时才复用；extern 覆盖成别的账号时必须重新取。
+  const storedCredentialsMatch =
+    merged.ipb_member_id === storedMemberId && merged.ipb_pass_hash === storedPassHash;
+  const storedSkForSite =
+    Boolean(storedSk) &&
+    storedCredentialsMatch &&
+    String(storedSkSite ?? "").trim().toUpperCase() === requestedSite;
+  merged.sk =
+    readExternString(externMap, EH_SK_CONFIG_KEY) || (storedSkForSite ? storedSk : "");
+  merged.skSite = merged.sk ? requestedSite : "";
 
   // Backward compatibility: legacy extern aggregate cookie overrides parts.
   const legacyExternCookie =
@@ -532,6 +641,11 @@ export async function readSettings(
     merged.ipb_pass_hash =
       findCookieValue(legacyExternCookie, "ipb_pass_hash") || merged.ipb_pass_hash;
     merged.igneous = findCookieValue(legacyExternCookie, "igneous") || merged.igneous;
+    const legacySk = findCookieValue(legacyExternCookie, "sk");
+    if (legacySk) {
+      merged.sk = legacySk;
+      merged.skSite = requestedSite;
+    }
   }
 
   let settings = validateSettingsInput(merged);
@@ -544,9 +658,12 @@ export async function readSettings(
   }
 
   if (!options?.skipExProbe) {
-    settings = await maybeRefreshExhentaiCookie(settings);
+    settings = await ensureExAccess(settings);
+    // EX 探测可能回退到表站：清掉里站会话，避免把 EX sk 发给 EH。
+    if (settings.sk && settings.skSite !== settings.site) {
+      settings = { ...settings, sk: "", skSite: "" };
+    }
     settings = { ...settings, forumCookie: buildForumCookie(settings) };
-    settings = await fallbackToEhIfExAccessDenied(settings);
   }
 
   return {
