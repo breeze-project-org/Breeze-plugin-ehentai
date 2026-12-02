@@ -66,6 +66,20 @@ for (const entry of entries) {
   tagNameMap.set(namespace, tags);
 }
 
+// 语言命名空间也收录翻译状态等标签，不能当作语言显示。
+const languageTags = tagNameMap.get("language");
+const nonLanguages = new Set(["translated", "rewrite", "text cleaned", "textless narrative"]);
+const languageOrder = new Set([
+  "chinese",
+  "japanese",
+  "english",
+  "korean",
+  ...(languageTags?.keys() ?? []),
+]);
+export const searchLanguageOptions = [...languageOrder]
+  .filter((tag) => languageTags?.has(tag) && !nonLanguages.has(tag))
+  .map((value) => ({ value, label: translateTag("language", value) }));
+
 function resolveNamespace(namespace: string): string {
   const normalized = normalizeKey(namespace);
   return namespaceAliasMap.get(normalized) ?? normalized;
