@@ -1,7 +1,7 @@
 {
   "name": "e-hentai",
   "uuid": "dba2a6cf-c495-4416-accf-c29263ab4016",
-  "iconUrl": "",
+  "iconUrl": "https://raw.githubusercontent.com/breeze-project-org/Breeze-plugin-ehentai/main/assets/icon.png",
   "describe": "e-hentai minimal reader plugin",
   "version": "0.1.11",
   "home": "https://github.com/breeze-project-org/Breeze-plugin-ehentai",
