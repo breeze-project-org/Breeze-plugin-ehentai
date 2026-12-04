@@ -1,10 +1,12 @@
 import { SearchResultContract } from "breeze-plugin-kit";
 import type { PluginSettings, SearchComicPayload } from "../domain/types";
+import { validationError } from "../errors/plugin-error";
 import { mapSearchResult } from "../mappers/comic.mapper";
 import { httpClient } from "../network/client";
 import { buildSearchEndpoint, buildSearchNavigationEndpoint } from "../network/endpoints";
 import { parseSearchPage } from "../parsers/search.parser";
 import { asRecord, normalizeKeyword, normalizePage } from "../utils/guards";
+import { searchLanguageOptions } from "../utils/tag-translation";
 import {
   buildRequestConfig,
   disableExAccess,
@@ -42,7 +44,7 @@ function pickValue(
   return payloadMap[key];
 }
 
-function readSelectedCategories(value: unknown): Set<string> | undefined {
+function readSelectedOptions(value: unknown): Set<string> | undefined {
   if (Array.isArray(value)) {
     return new Set(
       value
@@ -66,6 +68,30 @@ function readSelectedCategories(value: unknown): Set<string> | undefined {
   return undefined;
 }
 
+export function readSearchLanguages(value: unknown): string[] {
+  const selected = readSelectedOptions(value);
+  return searchLanguageOptions.map((option) => option.value).filter((tag) => selected?.has(tag));
+}
+
+function buildSearchKeyword(rawKeyword: unknown, languages: string[]): string {
+  if (!languages.length) return normalizeKeyword(rawKeyword);
+  const keyword = String(rawKeyword ?? "").trim() ? normalizeKeyword(rawKeyword) : "";
+  const terms = keyword.match(/(?:[^\s",]+|"[^"]*")+/g) ?? [];
+  // EH 只支持一组 OR。混在一起会把用户已有的 OR 标签误算作语言命中。
+  if (languages.length > 1 && terms.some((term) => term.startsWith("~"))) {
+    throw validationError("关键词已使用 ~ 或搜索，请只选一种语言，或移除关键词中的 ~ 条件。");
+  }
+  const inclusions = terms.filter(
+    (term) => !/^(?:-|~?(?:uploader|uploaduid|gid|comment|favnote):)/i.test(term),
+  );
+  const prefix = languages.length === 1 ? "l:" : "~l:";
+  const query = [keyword, ...languages.map((tag) => prefix + tag + "$")].filter(Boolean).join(" ");
+  if (inclusions.length + languages.length > 5 || query.length > 200) {
+    throw validationError("搜索超出站点限制（最多 5 个包含词、200 个字符），请减少关键词或语言。");
+  }
+  return query;
+}
+
 function computeFCatsBySelectedCategories(selectedCategories: Set<string>): string {
   let fCats = 0;
   if (!selectedCategories.has("misc")) fCats += 1;
@@ -86,7 +112,7 @@ function buildAdvancedQuery(
   payloadMap: Record<string, unknown>,
 ): Record<string, unknown> {
   const query: Record<string, unknown> = {};
-  const selectedCategories = readSelectedCategories(pickValue(extern, payloadMap, "categories"));
+  const selectedCategories = readSelectedOptions(pickValue(extern, payloadMap, "categories"));
   if (selectedCategories) {
     query.f_cats = computeFCatsBySelectedCategories(selectedCategories);
   } else {
@@ -144,7 +170,6 @@ export async function searchComicService(
   settings: PluginSettings,
 ): Promise<SearchResultContract> {
   const payloadMap = asRecord(payload as unknown as Record<string, unknown>);
-  const keyword = normalizeKeyword(payload.keyword);
   const page = normalizePage(payload.page, 1);
   const extern = asRecord(payload.extern);
   const isSearchAggregate =
@@ -158,16 +183,21 @@ export async function searchComicService(
   // 书签跳转回放：跳转那一次请求的 payload 顶层带 isSearchAggregate=true，
   // 直抓 extern 里记下的 currentUrl（当前页实际 URL）；平时走 nextUrl 链
   // （翻页）或关键词拼 URL（首屏）。标志只读顶层，不进 extern。
+  const navigationUrl =
+    (isSearchAggregate && currentUrlFromExtern) || (page > 1 && nextUrlFromExtern);
+  const keyword = navigationUrl
+    ? ""
+    : buildSearchKeyword(
+        payload.keyword,
+        readSearchLanguages(pickValue(extern, payloadMap, "languages")),
+      );
   let activeSettings = await ensureSkCookie(settings);
   let endpoint = "";
   let html = "";
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    endpoint =
-      isSearchAggregate && currentUrlFromExtern
-        ? buildSearchNavigationEndpoint(currentUrlFromExtern, activeSettings.site)
-        : page > 1 && nextUrlFromExtern
-          ? buildSearchNavigationEndpoint(nextUrlFromExtern, activeSettings.site)
-          : buildSearchEndpoint(keyword, page, activeSettings.site, advancedQuery);
+    endpoint = navigationUrl
+      ? buildSearchNavigationEndpoint(navigationUrl, activeSettings.site)
+      : buildSearchEndpoint(keyword, page, activeSettings.site, advancedQuery);
 
     const requestConfig = buildRequestConfig(activeSettings);
     html = requestConfig

@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, rs } from "@rstest/core";
 import { pluginConfig } from "breeze-plugin-kit";
-import { searchComic } from "../src/index";
+import { getAdvancedSearchScheme, searchComic } from "../src/index";
 import { httpClient } from "../src/network/client";
 import { resetExAccessProbeCache } from "../src/services/settings.service";
 
@@ -20,6 +20,58 @@ afterEach(() => {
 });
 
 describe("search contract", () => {
+  test("language filter uses the multi-choice schema and restores checked options", async () => {
+    const scheme = await getAdvancedSearchScheme({
+      extern: { languages: { english: true, japanese: false, chinese: true, translated: true } },
+    });
+    expect(scheme.scheme.fields).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          key: "languages",
+          kind: "multiChoice",
+          label: "语言选择",
+          options: expect.arrayContaining([{ value: "chinese", label: "汉语" }]),
+        }),
+      ]),
+    );
+    expect(scheme.data.values.languages).toEqual(["chinese", "english"]);
+    expect((await getAdvancedSearchScheme()).data.values.languages).toEqual([]);
+  });
+
+  test.each([
+    { keyword: "title:example", languages: [], query: "title:example" },
+    { keyword: "", languages: ["chinese"], query: "l:chinese$" },
+    { keyword: "~a:alice ~a:bob", languages: ["japanese"], query: "~a:alice ~a:bob l:japanese$" },
+    {
+      keyword: 'title:"two words"',
+      languages: ["english", "chinese", "english"],
+      query: 'title:"two words" ~l:chinese$ ~l:english$',
+    },
+  ])(
+    "applies selected languages in the site query: $query",
+    async ({ keyword, languages, query }) => {
+      const getText = rs
+        .spyOn(httpClient, "getText")
+        .mockResolvedValueOnce(fixture("search-empty.html"));
+      await searchComic({ keyword, extern: { languages, f_sfl: true, categories: ["manga"] } });
+      const params = new URL(String(getText.mock.calls[0][0])).searchParams;
+      expect(params.get("f_search")).toBe(query);
+      expect(params.get("f_cats")).toBe("1019");
+      expect(params.get("f_sfl")).toBe("on");
+    },
+  );
+
+  test.each(["~a:alice ~a:bob", "one two three four"])(
+    "rejects unrepresentable language queries: %s",
+    async (keyword) => {
+      const getText = rs.spyOn(httpClient, "getText");
+      await expect(
+        searchComic({ keyword, extern: { languages: ["chinese", "english"] } }),
+      ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+      expect(getText).not.toHaveBeenCalled();
+    },
+  );
+
   test("test_searchComic_valid_keyword_returns_search_result", async () => {
     rs.spyOn(httpClient, "getText").mockResolvedValueOnce(fixture("search.html"));
 
@@ -155,11 +207,15 @@ describe("search contract", () => {
       extern: {
         site: "EX",
         forumCookie: "ipb_member_id=1; ipb_pass_hash=2; igneous=stale; sk=session123",
+        languages: ["chinese"],
       },
     });
 
     expect(result.data.items).toHaveLength(1);
     expect(getTextSpy).toHaveBeenCalledTimes(2);
+    for (const [requestUrl] of getTextSpy.mock.calls) {
+      expect(new URL(String(requestUrl)).searchParams.get("f_search")).toBe("test l:chinese$");
+    }
     expect(String(getTextSpy.mock.calls[0]?.[0] ?? "")).toContain(
       "https://exhentai.org/?f_search=test",
     );

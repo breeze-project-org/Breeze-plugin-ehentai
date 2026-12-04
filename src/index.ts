@@ -60,7 +60,7 @@ import { fetchImageBytesService } from "./services/image.service";
 import { getInfoService } from "./services/info.service";
 import { getReadSnapshotService } from "./services/read-snapshot.service";
 import { getPreviewService } from "./services/preview.service";
-import { searchComicService } from "./services/search.service";
+import { readSearchLanguages, searchComicService } from "./services/search.service";
 import {
   buildRequestConfig,
   clearSkCookie,
@@ -76,6 +76,7 @@ import {
   saveCookiePart,
 } from "./services/settings.service";
 import { asRecord } from "./utils/guards";
+import { searchLanguageOptions } from "./utils/tag-translation";
 
 type SearchComicPayload = {
   keyword?: string;
@@ -667,6 +668,12 @@ export async function getAdvancedSearchScheme(
             { label: "Asian Porn", value: "asianporn" },
           ],
         },
+        {
+          key: "languages",
+          kind: "multiChoice",
+          label: "语言选择",
+          options: searchLanguageOptions,
+        },
         { key: "f_sh", kind: "switch" as const, label: "搜索 Expunged 内容" },
         { key: "f_sto", kind: "switch" as const, label: "只看有种子的画廊" },
         { key: "f_spf", kind: "text" as const, label: "最少页数" },
@@ -680,6 +687,7 @@ export async function getAdvancedSearchScheme(
     data: {
       values: {
         categories: selectedCategories,
+        languages: readSearchLanguages(extern.languages),
         f_sh: boolOr(extern.f_sh, false),
         f_sto: boolOr(extern.f_sto, false),
         f_spf: String(extern.f_spf ?? ""),
